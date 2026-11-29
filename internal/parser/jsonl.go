@@ -169,7 +169,8 @@ func ParseIncremental(cursor *FileCursor, cfg *config.Config) (*ParseResult, err
 							cacheRatio = (float64(raw.CacheReadTokens) / float64(totalPrompt)) * 100.0
 						}
 
-						incCost, rawCost, savings := cfg.CalculateCost(modelName, raw.InputTokens, raw.CacheReadTokens, raw.OutputTokens)
+						incCost, rawCost, savings, matched := cfg.CalculateCostWithMatch(modelName, raw.InputTokens, raw.CacheReadTokens, raw.OutputTokens)
+						isUnpriced := raw.Model != "" && !matched
 
 						toolSummary := ""
 						if len(raw.ToolCalls) > 0 {
@@ -216,6 +217,7 @@ func ParseIncremental(cursor *FileCursor, cfg *config.Config) (*ParseResult, err
 							ToolSummary:     toolSummary,
 							IsCompaction:    isCompaction,
 							CompactionNote:  compactionNote,
+							IsUnpricedModel: isUnpriced,
 						}
 						result.Events = append(result.Events, evt)
 					}

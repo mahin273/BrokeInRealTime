@@ -42,6 +42,7 @@ type TokenEvent struct {
 	ToolSummary     string    `json:"tool_summary,omitempty"`
 	IsCompaction    bool      `json:"is_compaction"`
 	CompactionNote  string    `json:"compaction_note,omitempty"`
+	IsUnpricedModel bool      `json:"is_unpriced_model,omitempty"`
 }
 
 // QuotaCooldown tracks server rate limit exhaustion (HTTP 429).

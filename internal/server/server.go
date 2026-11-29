@@ -32,10 +32,8 @@ func NewServer(port int, agg *aggregator.Aggregator) *Server {
 	}
 }
 
-// Start boots the WebSocket hub and HTTP server.
-func (s *Server) Start() error {
-	go s.hub.Run()
-
+// Handler builds the HTTP router for API endpoints, WebSocket, and embedded static UI.
+func (s *Server) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
 	// WebSocket route
@@ -61,6 +59,13 @@ func (s *Server) Start() error {
 		consumption := s.agg.GetConsumptionSummary()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(consumption)
+	})
+
+	// API Pricing route returning configured rates and passively discovered machine models
+	mux.HandleFunc("/api/pricing", func(w http.ResponseWriter, r *http.Request) {
+		catalog := s.agg.GetPricingCatalog()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(catalog)
 	})
 
 	// API Export route for Markdown & JSON telemetry reports
@@ -94,14 +99,26 @@ func (s *Server) Start() error {
 	// Static Assets route
 	webFS, err := fs.Sub(web.Content, ".")
 	if err != nil {
-		return fmt.Errorf("failed to mount web assets: %w", err)
+		return nil, fmt.Errorf("failed to mount web assets: %w", err)
 	}
 	mux.Handle("/", http.FileServer(http.FS(webFS)))
+
+	return mux, nil
+}
+
+// Start boots the WebSocket hub and HTTP server.
+func (s *Server) Start() error {
+	go s.hub.Run()
+
+	handler, err := s.Handler()
+	if err != nil {
+		return err
+	}
 
 	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
 	s.httpServer = &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

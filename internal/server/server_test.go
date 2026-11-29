@@ -30,34 +30,15 @@ func TestServerEndpoints(t *testing.T) {
 		CreatedAt:       time.Now(),
 	})
 
-	hub := NewHub(agg)
-	go hub.Run()
+	srv := NewServer(0, agg)
+	go srv.hub.Run()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.HandleWS)
-	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
-		snap := agg.Snapshot()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(snap)
-	})
-	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
-		sessions := agg.GetSessionsList()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(sessions)
-	})
-	mux.HandleFunc("/api/consumption", func(w http.ResponseWriter, r *http.Request) {
-		consumption := agg.GetConsumptionSummary()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(consumption)
-	})
-	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {
-		snap := agg.Snapshot()
-		md := GenerateMarkdownReport(snap)
-		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-		_, _ = w.Write([]byte(md))
-	})
+	handler, err := srv.Handler()
+	if err != nil {
+		t.Fatalf("failed to build server handler: %v", err)
+	}
 
-	server := httptest.NewServer(mux)
+	server := httptest.NewServer(handler)
 	defer server.Close()
 
 	// 1. Test /api/snapshot
@@ -111,6 +92,23 @@ func TestServerEndpoints(t *testing.T) {
 	}
 	if cons.AllTime.TotalTokens != 5100 {
 		t.Errorf("expected 5100 all time tokens in consumption summary, got %d", cons.AllTime.TotalTokens)
+	}
+
+	// 4b. Test /api/pricing
+	respPricing, err := http.Get(server.URL + "/api/pricing")
+	if err != nil {
+		t.Fatalf("GET /api/pricing failed: %v", err)
+	}
+	defer respPricing.Body.Close()
+	var catalog aggregator.PricingCatalog
+	if err := json.NewDecoder(respPricing.Body).Decode(&catalog); err != nil {
+		t.Fatalf("failed to decode pricing catalog: %v", err)
+	}
+	if _, ok := catalog.Models["gemini-4-hydrogen"]; !ok {
+		t.Errorf("expected gemini-4-hydrogen in /api/pricing models")
+	}
+	if len(catalog.DiscoveredModels) != 1 || catalog.DiscoveredModels[0] != "gemini-3.8-flash" {
+		t.Errorf("expected discovered_models [gemini-3.8-flash], got %v", catalog.DiscoveredModels)
 	}
 
 	// 5. Test WebSocket connection

@@ -55,3 +55,39 @@ func TestTieredPricing(t *testing.T) {
 		t.Errorf("expected argon cost %f, got %f", expectedArgon, argonCost)
 	}
 }
+
+func TestModelResolutionAndVariants(t *testing.T) {
+	cfg := DefaultConfig()
+
+	cases := []struct {
+		input     string
+		canonical string
+		matched   bool
+	}{
+		{"gemini-3.8-flash-high", "gemini-3.8-flash", true},
+		{"gemini-4-hydrogen-medium", "gemini-4-hydrogen", true},
+		{"gemini-4-hydrogen-high", "gemini-4-hydrogen", true},
+		{"gemini-4-hydrogen-xhigh", "gemini-4-hydrogen", true},
+		{"GEMINI-4-CARBON-PREVIEW-HIGH", "gemini-4-carbon", true},
+		{"gemini-4-hydrogen-001", "gemini-4-hydrogen", true},
+		{"gemini-99-quantum-high", "default", false},
+		{"", "default", false},
+	}
+
+	for _, tc := range cases {
+		gotKey, _, gotMatched := cfg.ResolveRate(tc.input)
+		if gotKey != tc.canonical || gotMatched != tc.matched {
+			t.Errorf("ResolveRate(%q) = (%q, %v), want (%q, %v)", tc.input, gotKey, gotMatched, tc.canonical, tc.matched)
+		}
+	}
+
+	// Verify gemini-4-hydrogen-high prices as gemini-4-hydrogen ($1.50 in, $0.075 cache, $7.50 out)
+	cost, _, _, matched := cfg.CalculateCostWithMatch("gemini-4-hydrogen-high", 1000000, 1000000, 1000000)
+	if !matched {
+		t.Fatalf("expected gemini-4-hydrogen-high to match configured model")
+	}
+	expected := 1.50 + 0.075 + 7.50
+	if math.Abs(cost-expected) > 0.0001 {
+		t.Errorf("expected %f, got %f", expected, cost)
+	}
+}

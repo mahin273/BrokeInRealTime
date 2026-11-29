@@ -21,17 +21,20 @@ type TimePoint struct {
 
 // StepData represents a single turn in the timeline and ledger.
 type StepData struct {
-	StepIndex       int64  `json:"step_index"`
-	TimeStr         string `json:"time_str"` // e.g. "17:27:24"
-	InputTokens     int64  `json:"input_tokens"`
-	CacheReadTokens int64  `json:"cache_read_tokens"`
-	OutputTokens    int64  `json:"output_tokens"`
-	ToolsCount      int    `json:"tools_count"`
-	OriginSource    string `json:"origin_source"` // "CLI" or "APP"
-	Model           string `json:"model"`
-	ToolSummary     string `json:"tool_summary,omitempty"`
-	IsCompaction    bool   `json:"is_compaction"`
-	CompactionNote  string `json:"compaction_note,omitempty"`
+	StepIndex       int64   `json:"step_index"`
+	TimeStr         string  `json:"time_str"` // e.g. "17:27:24"
+	InputTokens     int64   `json:"input_tokens"`
+	CacheReadTokens int64   `json:"cache_read_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	ToolsCount      int     `json:"tools_count"`
+	OriginSource    string  `json:"origin_source"` // "CLI" or "APP"
+	Model           string  `json:"model"`
+	IncrementalCost float64 `json:"incremental_cost"`
+	RawCost         float64 `json:"raw_cost"`
+	CacheSavings    float64 `json:"cache_savings"`
+	ToolSummary     string  `json:"tool_summary,omitempty"`
+	IsCompaction    bool    `json:"is_compaction"`
+	CompactionNote  string  `json:"compaction_note,omitempty"`
 }
 
 // SessionStats tracks totals for an individual conversation.
@@ -42,8 +45,17 @@ type SessionStats struct {
 	OutputTokens   int64
 	TotalTokens    int64
 	TotalCost      float64
+	TotalRawCost   float64
+	TotalSavings   float64
 	LastActivity   time.Time
 	LastContext    int64
+}
+
+// PricingCatalog exposes configured model rates and passively discovered machine models.
+type PricingCatalog struct {
+	Models           map[string]config.ModelRate `json:"models"`
+	DiscoveredModels []string                    `json:"discovered_models"`
+	UnpricedModels   []string                    `json:"unpriced_models,omitempty"`
 }
 
 // TelemetrySnapshot is the JSON payload broadcasted to web clients.
@@ -92,6 +104,8 @@ type TelemetrySnapshot struct {
 	Quota               parser.QuotaCooldown `json:"quota"`
 	Throughput60s       []int64              `json:"throughput_60s"` // 60 values (tokens/sec)
 	RecentEvents        []parser.TokenEvent  `json:"recent_events"`  // Last 30 events
+	DiscoveredModels    []string             `json:"discovered_models"`
+	UnpricedModels      []string             `json:"unpriced_models,omitempty"`
 }
 
 // Aggregator coordinates all telemetry accumulation and snapshot production.
@@ -138,6 +152,10 @@ type Aggregator struct {
 	// Recent events buffer (FIFO up to 50)
 	recentEvents []parser.TokenEvent
 
+	// Passively discovered models from local transcripts
+	discoveredModels map[string]bool
+	unpricedModels   map[string]bool
+
 	// Quota status
 	quota parser.QuotaCooldown
 }
@@ -155,6 +173,8 @@ func NewAggregator(cfg *config.Config) *Aggregator {
 		monthlyStats:     make(map[string]*parser.PeriodStat),
 		rollingSeconds:   make(map[int64]*TimePoint),
 		recentEvents:     make([]parser.TokenEvent, 0, 50),
+		discoveredModels: make(map[string]bool),
+		unpricedModels:   make(map[string]bool),
 		quota: parser.QuotaCooldown{
 			Active: false,
 		},
@@ -192,8 +212,24 @@ func (a *Aggregator) IngestEvent(evt parser.TokenEvent) {
 	ss.OutputTokens += evt.OutputTokens
 	ss.TotalTokens += evt.TotalTokens
 	ss.TotalCost += evt.IncrementalCost
+	ss.TotalRawCost += evt.RawCost
+	ss.TotalSavings += evt.CacheSavings
 	ss.LastActivity = evt.CreatedAt
 	ss.LastContext = evt.InputTokens + evt.CacheReadTokens
+
+	// Record passively discovered models from transcripts
+	if evt.Model != "" {
+		if a.cfg != nil {
+			canonical, _, matched := a.cfg.ResolveRate(evt.Model)
+			if matched {
+				a.discoveredModels[canonical] = true
+			} else if evt.IsUnpricedModel {
+				a.unpricedModels[strings.ToLower(strings.TrimSpace(evt.Model))] = true
+			}
+		} else {
+			a.discoveredModels[strings.ToLower(strings.TrimSpace(evt.Model))] = true
+		}
+	}
 
 	// Mark active session as the conversation with the most recent event timestamp
 	if a.activeSessionID == "" || evt.CreatedAt.After(a.latestEventTime) {
@@ -324,6 +360,9 @@ func (a *Aggregator) IngestEvent(evt parser.TokenEvent) {
 		ToolsCount:      evt.ToolsCount,
 		OriginSource:    evt.OriginSource,
 		Model:           evt.Model,
+		IncrementalCost: evt.IncrementalCost,
+		RawCost:         evt.RawCost,
+		CacheSavings:    evt.CacheSavings,
 		ToolSummary:     evt.ToolSummary,
 		IsCompaction:    evt.IsCompaction,
 		CompactionNote:  evt.CompactionNote,
@@ -428,12 +467,13 @@ func (a *Aggregator) SnapshotForSession(targetID string) TelemetrySnapshot {
 		sessionCache = sessionStats.CacheTokens
 		sessionOut = sessionStats.OutputTokens
 		sessionCost = sessionStats.TotalCost
+		sessionRaw = sessionStats.TotalRawCost
+		sessionSave = sessionStats.TotalSavings
 		sessionContext = sessionStats.LastContext
 		totalPrompt := sessionIn + sessionCache
 		if totalPrompt > 0 {
 			sessionCacheRatio = (float64(sessionCache) / float64(totalPrompt)) * 100.0
 		}
-		sessionCost, sessionRaw, sessionSave = a.cfg.CalculateCost("gemini-3.8-flash", sessionIn, sessionCache, sessionOut)
 	} else {
 		sessionTokens = a.globalInput + a.globalCached + a.globalOutput
 		sessionIn = a.globalInput
@@ -551,6 +591,7 @@ func (a *Aggregator) SnapshotForSession(targetID string) TelemetrySnapshot {
 	}
 
 	consumption := a.computeConsumptionSummary(now)
+	discoveredList, unpricedList := a.sortedModelListsLocked()
 
 	return TelemetrySnapshot{
 		Timestamp:           nowSec,
@@ -588,6 +629,8 @@ func (a *Aggregator) SnapshotForSession(targetID string) TelemetrySnapshot {
 		Quota:               a.quota,
 		Throughput60s:       throughput,
 		RecentEvents:        eventsCopy,
+		DiscoveredModels:    discoveredList,
+		UnpricedModels:      unpricedList,
 	}
 }
 
@@ -788,5 +831,41 @@ func (a *Aggregator) GetConsumptionSummary() parser.ConsumptionSummary {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.computeConsumptionSummary(time.Now())
+}
+
+func (a *Aggregator) sortedModelListsLocked() (discovered []string, unpriced []string) {
+	discovered = make([]string, 0, len(a.discoveredModels))
+	for m := range a.discoveredModels {
+		discovered = append(discovered, m)
+	}
+	sort.Strings(discovered)
+
+	if len(a.unpricedModels) > 0 {
+		unpriced = make([]string, 0, len(a.unpricedModels))
+		for m := range a.unpricedModels {
+			unpriced = append(unpriced, m)
+		}
+		sort.Strings(unpriced)
+	}
+	return discovered, unpriced
+}
+
+// GetPricingCatalog returns configured model pricing alongside passively discovered machine models.
+func (a *Aggregator) GetPricingCatalog() PricingCatalog {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	modelsCopy := make(map[string]config.ModelRate)
+	if a.cfg != nil {
+		for k, v := range a.cfg.Models {
+			modelsCopy[k] = v
+		}
+	}
+	discovered, unpriced := a.sortedModelListsLocked()
+	return PricingCatalog{
+		Models:           modelsCopy,
+		DiscoveredModels: discovered,
+		UnpricedModels:   unpriced,
+	}
 }
 

@@ -1,21 +1,37 @@
 {
   "models": {
     "gemini-3.8-flash": {
+      "display_name": "Gemini 3.8 Flash",
       "input_per_million": 0.15,
       "cache_per_million": 0.0375,
       "output_per_million": 0.60
     },
+    "gemini-4-hydrogen": {
+      "display_name": "Gemini 4 Hydrogen",
+      "input_per_million": 1.50,
+      "cache_per_million": 0.075,
+      "output_per_million": 7.50
+    },
+    "gemini-4-carbon": {
+      "display_name": "Gemini 4 Carbon",
+      "input_per_million": 2.00,
+      "cache_per_million": 0.10,
+      "output_per_million": 10.00
+    },
     "argon": {
+      "display_name": "Argon",
       "input_per_million": 1.25,
       "cache_per_million": 0.3125,
       "output_per_million": 5.00
     },
     "gemini-4-argon": {
+      "display_name": "Gemini 4 Argon",
       "input_per_million": 1.25,
       "cache_per_million": 0.3125,
       "output_per_million": 5.00
     },
     "default": {
+      "display_name": "Default Fallback",
       "input_per_million": 0.15,
       "cache_per_million": 0.0375,
       "output_per_million": 0.60

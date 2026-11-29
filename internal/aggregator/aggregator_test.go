@@ -113,3 +113,64 @@ func TestAggregatorIngestAndSnapshot(t *testing.T) {
 		t.Errorf("expected 2 turns in consumption summary, got %d", cons.AllTime.TurnCount)
 	}
 }
+
+func TestMultiModelSessionCostAndDiscovery(t *testing.T) {
+	cfg := config.DefaultConfig()
+	agg := NewAggregator(cfg)
+
+	now := time.Now()
+	costH, rawH, saveH, matchedH := cfg.CalculateCostWithMatch("gemini-4-hydrogen-high", 1000000, 1000000, 1000000)
+	if !matchedH {
+		t.Fatalf("expected gemini-4-hydrogen-high to match")
+	}
+
+	agg.IngestEvent(parser.TokenEvent{
+		ID:              "h-1",
+		ConversationID:  "c-hydro",
+		StepIndex:       1,
+		OriginSource:    "APP",
+		Model:           "gemini-4-hydrogen-high",
+		InputTokens:     1000000,
+		CacheReadTokens: 1000000,
+		OutputTokens:    1000000,
+		TotalTokens:     3000000,
+		IncrementalCost: costH,
+		RawCost:         rawH,
+		CacheSavings:    saveH,
+		CreatedAt:       now,
+	})
+
+	agg.IngestEvent(parser.TokenEvent{
+		ID:              "u-1",
+		ConversationID:  "c-hydro",
+		StepIndex:       2,
+		OriginSource:    "APP",
+		Model:           "gemini-future-unknown",
+		InputTokens:     1000,
+		CacheReadTokens: 0,
+		OutputTokens:    100,
+		TotalTokens:     1100,
+		IncrementalCost: 0.00021,
+		RawCost:         0.00021,
+		CacheSavings:    0,
+		CreatedAt:       now.Add(time.Second),
+		IsUnpricedModel: true,
+	})
+
+	snap := agg.SnapshotForSession("c-hydro")
+	expectedCost := costH + 0.00021
+	if snap.TotalCost < expectedCost-0.0001 || snap.TotalCost > expectedCost+0.0001 {
+		t.Errorf("expected session TotalCost %.5f (preserving per-model cost), got %.5f", expectedCost, snap.TotalCost)
+	}
+	if len(snap.DiscoveredModels) != 1 || snap.DiscoveredModels[0] != "gemini-4-hydrogen" {
+		t.Errorf("expected discovered_models [gemini-4-hydrogen], got %v", snap.DiscoveredModels)
+	}
+	if len(snap.UnpricedModels) != 1 || snap.UnpricedModels[0] != "gemini-future-unknown" {
+		t.Errorf("expected unpriced_models [gemini-future-unknown], got %v", snap.UnpricedModels)
+	}
+
+	cat := agg.GetPricingCatalog()
+	if _, ok := cat.Models["gemini-4-hydrogen"]; !ok {
+		t.Errorf("expected gemini-4-hydrogen in pricing catalog")
+	}
+}
