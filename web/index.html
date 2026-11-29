@@ -363,8 +363,7 @@
         <div class="select-wrapper">
           <span style="color:var(--muted-foreground); font-weight:600;">Pricing:</span>
           <select id="modelSelect">
-            <option value="gemini-3.8-flash" selected>Gemini 3.8 Flash</option>
-            <option value="argon">Argon</option>
+            <option value="auto" selected>Auto (Actual Model)</option>
           </select>
         </div>
       </div>
@@ -907,10 +906,10 @@
 
   <script>
     // --- Application State ---
-    let steps = []; // [step_index, time_str, input_tokens, cache_read_tokens, output_tokens, tools_count, source, model, tool_summary, is_compaction, compaction_note]
+    let steps = []; // [step_index, time_str, input_tokens, cache_read_tokens, output_tokens, tools_count, source, model, tool_summary, is_compaction, compaction_note, incremental_cost, raw_cost, cache_savings]
     let velocityData = new Array(60).fill(0);
     let isLiveActive = true;
-    let selectedModel = 'gemini-3.8-flash';
+    let selectedModel = 'auto';
     let visibleWindow = 60;
     let hoveredIndex = -1;
     let latestSnapshot = null;
@@ -918,12 +917,116 @@
     let allSessionsList = [];
     let donutScope = 'active'; // 'active', 'window', 'session'
 
-    // Pricing models ($ per 1,000,000 tokens)
-    const PRICING = {
-      'gemini-3.8-flash': { input: 0.15, cache: 0.0375, output: 0.60 },
-      'argon': { input: 1.25, cache: 0.3125, output: 5.00 },
-      'gemini-4-argon': { input: 1.25, cache: 0.3125, output: 5.00 }
+    // Pricing models ($ per 1,000,000 tokens), hydrated from /api/pricing
+    let PRICING = {
+      'gemini-3.8-flash': { display_name: 'Gemini 3.8 Flash', input_per_million: 0.15, cache_per_million: 0.0375, output_per_million: 0.60 },
+      'default': { display_name: 'Default Fallback', input_per_million: 0.15, cache_per_million: 0.0375, output_per_million: 0.60 }
     };
+    let discoveredModels = [];
+    const notifiedUnpricedModels = new Set();
+
+    function formatModelLabel(key, rate) {
+      if (rate && rate.display_name) return rate.display_name;
+      return key.split('-').map(p => p ? p[0].toUpperCase() + p.slice(1) : p).join(' ');
+    }
+
+    function populateModelSelect() {
+      const sel = document.getElementById('modelSelect');
+      const prev = selectedModel || sel.value || 'auto';
+      sel.innerHTML = '';
+
+      const autoOpt = document.createElement('option');
+      autoOpt.value = 'auto';
+      autoOpt.textContent = 'Auto (Actual Model)';
+      sel.appendChild(autoOpt);
+
+      const discoveredSet = new Set(discoveredModels || []);
+      const allKeys = Object.keys(PRICING).filter(k => k !== 'default').sort();
+      const detectedKeys = allKeys.filter(k => discoveredSet.has(k));
+      const otherKeys = allKeys.filter(k => !discoveredSet.has(k));
+
+      if (detectedKeys.length > 0) {
+        const grp = document.createElement('optgroup');
+        grp.label = 'Detected on This Machine';
+        detectedKeys.forEach(k => {
+          const opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = formatModelLabel(k, PRICING[k]);
+          grp.appendChild(opt);
+        });
+        sel.appendChild(grp);
+      }
+
+      if (otherKeys.length > 0) {
+        const grp = document.createElement('optgroup');
+        grp.label = detectedKeys.length > 0 ? 'Other Pricing Presets' : 'Configured Models';
+        otherKeys.forEach(k => {
+          const opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = formatModelLabel(k, PRICING[k]);
+          grp.appendChild(opt);
+        });
+        sel.appendChild(grp);
+      }
+
+      if (prev === 'auto' || PRICING[prev]) {
+        sel.value = prev;
+        selectedModel = prev;
+      } else {
+        sel.value = 'auto';
+        selectedModel = 'auto';
+      }
+    }
+
+    async function loadPricingCatalog() {
+      try {
+        const res = await fetch('/api/pricing');
+        if (!res.ok) return;
+        const catalog = await res.json();
+        if (catalog && catalog.models) {
+          PRICING = catalog.models;
+        }
+        if (catalog && Array.isArray(catalog.discovered_models)) {
+          discoveredModels = catalog.discovered_models;
+        }
+        if (catalog && Array.isArray(catalog.unpriced_models)) {
+          notifyUnpricedModels(catalog.unpriced_models);
+        }
+        populateModelSelect();
+        updateKPIs();
+      } catch (err) {
+        console.error('Failed to load pricing catalog', err);
+      }
+    }
+
+    function notifyUnpricedModels(list) {
+      if (!Array.isArray(list)) return;
+      for (const m of list) {
+        if (m && !notifiedUnpricedModels.has(m)) {
+          notifiedUnpricedModels.add(m);
+          addEventLog(`Unpriced model "${escapeHtml(m)}" detected — using fallback rate; add it to pricing.json`, 'CONFIG', 'tag-cli');
+        }
+      }
+    }
+
+    function computeCostWithRate(rate, inputTokens, cacheTokens, outputTokens) {
+      const r = rate || PRICING['default'] || { input_per_million: 0.15, cache_per_million: 0.0375, output_per_million: 0.60 };
+      const totalPrompt = inputTokens + cacheTokens;
+      let inRate = r.input_per_million ?? r.input ?? 0.15;
+      let cacheRate = r.cache_per_million ?? r.cache ?? 0.0375;
+      let outRate = r.output_per_million ?? r.output ?? 0.60;
+
+      if (r.context_tiered && totalPrompt > r.context_tiered.threshold) {
+        inRate = r.context_tiered.high_input_per_million;
+        cacheRate = r.context_tiered.high_cache_per_million;
+        outRate = r.context_tiered.high_output_per_million;
+      }
+
+      const raw = (totalPrompt / 1000000) * inRate + (outputTokens / 1000000) * outRate;
+      const real = (inputTokens / 1000000) * inRate + (cacheTokens / 1000000) * cacheRate + (outputTokens / 1000000) * outRate;
+      const savings = Math.max(0, raw - real);
+      return { real, raw, savings };
+    }
 
     // DOM Elements
     const mainCanvas = document.getElementById('mainChartCanvas');
@@ -1004,11 +1107,33 @@
         cLabel.style.color = 'var(--muted-foreground)';
       }
 
-      // Dynamic Cost Recalculation based on selected model
-      const rates = PRICING[selectedModel] || PRICING['gemini-3.8-flash'];
-      const costReal = (totalInput * rates.input + totalCache * rates.cache + totalOutput * rates.output) / 1000000;
-      const costWithoutCache = ((totalInput + totalCache) * rates.input + totalOutput * rates.output) / 1000000;
-      const savings = Math.max(0, costWithoutCache - costReal);
+      // Dynamic Cost Recalculation: Auto uses backend per-step model pricing; manual overrides apply chosen preset
+      let costReal = 0;
+      let savings = 0;
+      if (selectedModel === 'auto') {
+        if (steps.length > 0) {
+          for (let s of steps) {
+            if (typeof s[11] === 'number') {
+              costReal += s[11];
+              savings += (typeof s[13] === 'number' ? s[13] : 0);
+            } else {
+              const res = computeCostWithRate(PRICING[s[7]] || PRICING['default'], s[2], s[3], s[4]);
+              costReal += res.real;
+              savings += res.savings;
+            }
+          }
+        } else if (latestSnapshot) {
+          costReal = latestSnapshot.total_cost || 0;
+          savings = latestSnapshot.total_savings || 0;
+        }
+      } else {
+        const rates = PRICING[selectedModel] || PRICING['default'];
+        for (let s of steps) {
+          const res = computeCostWithRate(rates, s[2], s[3], s[4]);
+          costReal += res.real;
+          savings += res.savings;
+        }
+      }
 
       document.getElementById('kpiEstCost').textContent = formatUSD(costReal);
       document.getElementById('kpiSavings').textContent = `Saved ${formatUSD(savings)} (Cache)`;
@@ -1873,6 +1998,14 @@
           document.getElementById('sessionTitleSub').innerHTML = `<span style="color:var(--foreground); font-weight:600;">${prefix}</span> "${escapeHtml(snap.session_title)}" <span style="color:var(--muted-foreground); margin-left:8px;">• Realtime token & cost telemetry</span>`;
         }
 
+        if (Array.isArray(snap.discovered_models) && snap.discovered_models.join('|') !== discoveredModels.join('|')) {
+          discoveredModels = snap.discovered_models;
+          populateModelSelect();
+        }
+        if (Array.isArray(snap.unpriced_models)) {
+          notifyUnpricedModels(snap.unpriced_models);
+        }
+
         if (snap.steps && snap.steps.length > 0) {
           steps = snap.steps.map(s => [
             s.step_index,
@@ -1885,7 +2018,10 @@
             s.model,
             s.tool_summary,
             s.is_compaction,
-            s.compaction_note
+            s.compaction_note,
+            s.incremental_cost,
+            s.raw_cost,
+            s.cache_savings
           ]);
 
           const scrubber = document.getElementById('rangeScrubber');
@@ -1946,6 +2082,14 @@
 
           updateVelocityUI(snap);
 
+          if (Array.isArray(snap.discovered_models) && snap.discovered_models.join('|') !== discoveredModels.join('|')) {
+            discoveredModels = snap.discovered_models;
+            populateModelSelect();
+          }
+          if (Array.isArray(snap.unpriced_models)) {
+            notifyUnpricedModels(snap.unpriced_models);
+          }
+
           if (snap.steps && snap.steps.length > 0) {
             const prevLen = steps.length;
             steps = snap.steps.map(s => [
@@ -1959,7 +2103,10 @@
               s.model,
               s.tool_summary,
               s.is_compaction,
-              s.compaction_note
+              s.compaction_note,
+              s.incremental_cost,
+              s.raw_cost,
+              s.cache_savings
             ]);
 
             // If new step added, log to event feed
@@ -2029,7 +2176,7 @@
           const totalPrompt = target[2] + target[3];
           const rate = totalPrompt > 0 ? ((target[3] / totalPrompt) * 100).toFixed(1) + '%' : '0.0%';
           document.getElementById('tooltipEfficiency').textContent = rate;
-          document.getElementById('tooltipSource').textContent = target[6] || 'APP';
+          document.getElementById('tooltipSource').textContent = target[7] ? `${target[6] || 'APP'} • ${target[7]}` : (target[6] || 'APP');
 
           // Compaction Indicator in Tooltip
           const compBanner = document.getElementById('tooltipCompactionBanner');
@@ -2289,6 +2436,8 @@
       renderVelocity();
     });
 
+    populateModelSelect();
+    loadPricingCatalog();
     connectWS();
   </script>
 </body>

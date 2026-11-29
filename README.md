@@ -153,17 +153,25 @@ Usage of ./broke-daemon:
 
 ## Pricing Configuration
 
-Model rates can be customized in `pricing.json` (or placed in `~/.config/brokeinrealtime/pricing.json`):
+Model rates can be customized in `pricing.json` (or placed in `~/.config/brokeinrealtime/pricing.json`). The dashboard dynamically loads configured models via `/api/pricing`, passively highlights models detected in your local transcripts, and defaults to `Auto (Actual Model)` per-step pricing. Thinking-effort suffixes (`-low`, `-medium`, `-high`, `-xhigh`) resolve automatically to their base model key:
 
 ```json
 {
   "models": {
     "gemini-3.8-flash": {
+      "display_name": "Gemini 3.8 Flash",
       "input_per_million": 0.15,
       "cache_per_million": 0.0375,
       "output_per_million": 0.60
     },
+    "gemini-4-hydrogen": {
+      "display_name": "Gemini 4 Hydrogen",
+      "input_per_million": 1.50,
+      "cache_per_million": 0.075,
+      "output_per_million": 7.50
+    },
     "argon": {
+      "display_name": "Argon",
       "input_per_million": 1.25,
       "cache_per_million": 0.3125,
       "output_per_million": 5.00
