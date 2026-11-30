@@ -4,8 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -91,5 +95,38 @@ func TestApplyUpdate(t *testing.T) {
 	}
 	if info.Mode().Perm()&0111 == 0 {
 		t.Errorf("expected file to be executable, got perm: %v", info.Mode().Perm())
+	}
+}
+
+func TestFetchLatestReleaseRateLimitFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/latest":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case "/web/latest":
+			http.Redirect(w, r, "/releases/tag/v1.3.0", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	rel, err := fetchLatestReleaseWithURLs(srv.Client(), srv.URL+"/api/latest", srv.URL+"/web/latest", srv.URL+"/download")
+	if err != nil {
+		t.Fatalf("expected fallback to succeed, got error: %v", err)
+	}
+	if rel.TagName != "v1.3.0" {
+		t.Errorf("expected tag v1.3.0, got %q", rel.TagName)
+	}
+
+	expectedAsset := fmt.Sprintf("broke-daemon-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	expectedURL := fmt.Sprintf("%s/download/v1.3.0/%s", srv.URL, expectedAsset)
+	asset, err := FindAsset(rel, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("FindAsset failed on fallback release: %v", err)
+	}
+	if asset.BrowserDownloadURL != expectedURL {
+		t.Errorf("expected download URL %q, got %q", expectedURL, asset.BrowserDownloadURL)
 	}
 }

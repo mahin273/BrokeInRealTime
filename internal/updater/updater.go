@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -33,38 +34,106 @@ type Asset struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
-// FetchLatestRelease queries the GitHub Releases API for the latest release.
+// FetchLatestRelease queries the GitHub Releases API for the latest release,
+// falling back to the unthrottled github.com /releases/latest redirect if rate-limited.
 func FetchLatestRelease(client *http.Client) (*ReleaseInfo, error) {
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", RepoOwner, RepoName)
+	webLatestURL := fmt.Sprintf("https://github.com/%s/%s/releases/latest", RepoOwner, RepoName)
+	webDownloadBase := fmt.Sprintf("https://github.com/%s/%s/releases/download", RepoOwner, RepoName)
+	return fetchLatestReleaseWithURLs(client, apiURL, webLatestURL, webDownloadBase)
+}
+
+func fetchLatestReleaseWithURLs(client *http.Client, apiURL, webLatestURL, webDownloadBase string) (*ReleaseInfo, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
 
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", RepoOwner, RepoName)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", apiURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create release request: %w", err)
 	}
 
 	req.Header.Set("User-Agent", "BrokeInRealTime-Updater")
 	req.Header.Set("Accept", "application/vnd.github.v3+json")
+	if token := firstNonEmptyEnv("GITHUB_TOKEN", "GH_TOKEN"); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 
 	resp, err := client.Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var rel ReleaseInfo
+			if decErr := json.NewDecoder(resp.Body).Decode(&rel); decErr != nil {
+				return nil, fmt.Errorf("failed to parse release metadata: %w", decErr)
+			}
+			return &rel, nil
+		}
+		if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+			body, _ := io.ReadAll(resp.Body)
+			return nil, fmt.Errorf("GitHub API returned status %d: %s", resp.StatusCode, string(body))
+		}
+	}
+
+	// Fallback: GitHub web /releases/latest redirect is not subject to REST API rate limits.
+	return fetchLatestViaRedirect(client, webLatestURL, webDownloadBase)
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func fetchLatestViaRedirect(baseClient *http.Client, webLatestURL, webDownloadBase string) (*ReleaseInfo, error) {
+	redirectClient := *baseClient
+	redirectClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	req, err := http.NewRequest("HEAD", webLatestURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to reach GitHub API: %w", err)
+		return nil, fmt.Errorf("failed to create redirect check request: %w", err)
+	}
+	req.Header.Set("User-Agent", "BrokeInRealTime-Updater")
+
+	resp, err := redirectClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve latest release redirect: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("GitHub API returned status %d: %s", resp.StatusCode, string(body))
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, webLatestURL)
 	}
 
-	var rel ReleaseInfo
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("failed to parse release metadata: %w", err)
+	loc := resp.Header.Get("Location")
+	if loc == "" {
+		return nil, fmt.Errorf("missing Location header from %s", webLatestURL)
 	}
 
-	return &rel, nil
+	// Location ends with /releases/tag/<tag>
+	tag := strings.TrimSpace(path.Base(strings.Split(loc, "?")[0]))
+	if tag == "" || tag == "." || tag == "latest" {
+		return nil, fmt.Errorf("could not parse tag from redirect location %q", loc)
+	}
+
+	targetName := fmt.Sprintf("broke-daemon-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+	downloadURL := fmt.Sprintf("%s/%s/%s", strings.TrimRight(webDownloadBase, "/"), tag, targetName)
+
+	return &ReleaseInfo{
+		TagName: tag,
+		Name:    tag,
+		Assets: []Asset{
+			{
+				Name:               targetName,
+				BrowserDownloadURL: downloadURL,
+			},
+		},
+	}, nil
 }
 
 // FindAsset locates the appropriate tarball for the given OS and architecture.
